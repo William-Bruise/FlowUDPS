@@ -84,6 +84,20 @@ def run(args):
         y = operator.A(img)
         y = y + 0.03 * torch.randn_like(y)
 
+        solver_kwargs = {}
+        if args.method == 'flowdps':
+            solver_kwargs = {
+                'posterior_mode': args.posterior_mode,
+                'uc_cov_mode': args.uc_cov_mode,
+                'uc_mc_samples': args.uc_mc_samples,
+                'uc_perturb_scale': args.uc_perturb_scale,
+                'uc_noise_sigma': args.uc_noise_sigma,
+                'uc_var_eps': args.uc_var_eps,
+                'uc_include_logdet': args.uc_include_logdet,
+                'uc_detach_cov': args.uc_detach_cov,
+                'uc_branch_correct_steps': args.uc_branch_correct_steps,
+            }
+
         out = solver.sample(measurement=y,
                             operator=operator,
                             prompts=prompts[i] if len(prompts)>1 else prompts[0],
@@ -93,7 +107,8 @@ def run(args):
                             step_size=args.step_size,
                             task=args.task,
                             prompt_emb=prompt_embs[i] if len(prompt_embs)>1 else prompt_embs[0],
-                            null_emb=null_embs
+                            null_emb=null_embs,
+                            **solver_kwargs
                             )
         # save results
         save_image(operator.At(y).reshape(img.shape),
@@ -135,6 +150,15 @@ if __name__ == "__main__":
 
     # solver params
     parser.add_argument('--step_size', type=float, default=15.0)
+    parser.add_argument('--posterior_mode', type=str, default='flowdps', choices=['flowdps', 'uc_flowdps'])
+    parser.add_argument('--uc_cov_mode', type=str, default='mc_diag', choices=['none', 'mc_diag'])
+    parser.add_argument('--uc_mc_samples', type=int, default=4)
+    parser.add_argument('--uc_perturb_scale', type=float, default=0.05)
+    parser.add_argument('--uc_noise_sigma', type=float, default=0.03)
+    parser.add_argument('--uc_var_eps', type=float, default=1e-6)
+    parser.add_argument('--uc_include_logdet', default=False, action='store_true')
+    parser.add_argument('--uc_detach_cov', default=False, action='store_true')
+    parser.add_argument('--uc_branch_correct_steps', type=int, default=3)
     parser.add_argument('--efficient_memory',default=False, action='store_true')
     args = parser.parse_args()
 

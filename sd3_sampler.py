@@ -259,6 +259,87 @@ class SD3FlowDPS(SD3Euler):
 
         return z0t.detach()
 
+    def _estimate_measurement_cov_diag(self, z_corr, operator, uc_mc_samples:int,
+                                       uc_perturb_scale:float, uc_var_eps:float,
+                                       uc_detach_cov:bool):
+        """Estimate diag(A Sigma A^T) by perturbing the clean latent branch.
+
+        The returned tensor is in measurement space and has exactly the same
+        shape as ``operator.A(self.decode(z_corr))``. Set ``uc_detach_cov`` to
+        avoid differentiating through the Monte Carlo variance estimate while
+        preserving gradients through the main prediction branch.
+        """
+        var_floor = max(float(uc_var_eps), torch.finfo(torch.float32).tiny)
+        if uc_mc_samples < 2 or uc_perturb_scale == 0.0:
+            with torch.no_grad():
+                y_template = operator.A(self.decode(z_corr).float())
+            return torch.full_like(y_template, var_floor, dtype=torch.float32)
+
+        z_for_cov = z_corr.detach() if uc_detach_cov else z_corr
+        y_samples = []
+        context = torch.no_grad() if uc_detach_cov else torch.enable_grad()
+        with context:
+            for _ in range(uc_mc_samples):
+                z_sample = z_for_cov + uc_perturb_scale * torch.randn_like(z_for_cov)
+                x_sample = self.decode(z_sample).float()
+                y_samples.append(operator.A(x_sample).float())
+
+        y_stack = torch.stack(y_samples, dim=0)
+        return y_stack.var(dim=0, unbiased=False).clamp_min(var_floor)
+
+    def _uc_measurement_loss(self, z_corr, operator, measurement, uc_noise_sigma:float,
+                             uc_cov_mode:str, uc_mc_samples:int, uc_perturb_scale:float,
+                             uc_var_eps:float, uc_include_logdet:bool,
+                             uc_detach_cov:bool):
+        x_corr = self.decode(z_corr).float()
+        y_pred = operator.A(x_corr).float()
+        measurement = measurement.to(device=y_pred.device, dtype=y_pred.dtype)
+
+        if uc_cov_mode == "none":
+            cov_diag = torch.zeros_like(y_pred)
+        elif uc_cov_mode == "mc_diag":
+            cov_diag = self._estimate_measurement_cov_diag(
+                z_corr, operator, uc_mc_samples, uc_perturb_scale, uc_var_eps, uc_detach_cov
+            ).to(device=y_pred.device, dtype=y_pred.dtype)
+        else:
+            raise ValueError(f"Unknown uc_cov_mode: {uc_cov_mode}")
+
+        var_floor = max(float(uc_var_eps), torch.finfo(y_pred.dtype).tiny)
+        S_diag = (uc_noise_sigma ** 2 + cov_diag).clamp_min(var_floor)
+        residual = measurement - y_pred
+        loss = 0.5 * (residual.square() / S_diag).reshape(y_pred.shape[0], -1).sum(dim=1).mean()
+        if uc_include_logdet:
+            loss = loss + 0.5 * torch.log(S_diag).reshape(y_pred.shape[0], -1).sum(dim=1).mean()
+        return loss, S_diag
+
+    def uc_data_consistency(self, z0t, operator, measurement, task, stepsize:int=30.0,
+                            uc_cov_mode:str="mc_diag", uc_mc_samples:int=4,
+                            uc_perturb_scale:float=0.05, uc_noise_sigma:float=0.03,
+                            uc_var_eps:float=1e-6, uc_include_logdet:bool=False,
+                            uc_detach_cov:bool=False, uc_branch_correct_steps:int=3):
+        if uc_cov_mode == "none" and uc_branch_correct_steps == 0:
+            return self.data_consistency(z0t, operator, measurement, task=task, stepsize=stepsize)
+
+        z_corr = z0t.requires_grad_(True)
+        num_iters = max(uc_branch_correct_steps, 0)
+        for _ in range(num_iters):
+            if uc_cov_mode == "none":
+                x_corr = self.decode(z_corr).float()
+                if "sr" in task:
+                    loss = torch.linalg.norm((operator.A_pinv(measurement) - operator.A_pinv(operator.A(x_corr))).view(1, -1))
+                else:
+                    loss = torch.linalg.norm((operator.At(measurement) - operator.At(operator.A(x_corr))).view(1, -1))
+            else:
+                loss, _ = self._uc_measurement_loss(
+                    z_corr, operator, measurement, uc_noise_sigma, uc_cov_mode,
+                    uc_mc_samples, uc_perturb_scale, uc_var_eps, uc_include_logdet,
+                    uc_detach_cov
+                )
+            grad = torch.autograd.grad(loss, z_corr)[0].half()
+            z_corr = z_corr - stepsize*grad
+
+        return z_corr.detach()
+
     def sample(self, measurement, operator, task,
                prompts: List[str], NFE:int,
                img_shape: Optional[Tuple[int]]=None,
@@ -266,7 +347,16 @@ class SD3FlowDPS(SD3Euler):
                step_size: float=30.0,
                latent:Optional[List[torch.Tensor]]=None,
                prompt_emb:Optional[List[torch.Tensor]]=None,
-               null_emb:Optional[List[torch.Tensor]]=None):
+               null_emb:Optional[List[torch.Tensor]]=None,
+               posterior_mode:str="flowdps",
+               uc_cov_mode:str="mc_diag",
+               uc_mc_samples:int=4,
+               uc_perturb_scale:float=0.05,
+               uc_noise_sigma:float=0.03,
+               uc_var_eps:float=1e-6,
+               uc_include_logdet:bool=False,
+               uc_detach_cov:bool=False,
+               uc_branch_correct_steps:int=3):
 
         imgH, imgW = img_shape if img_shape is not None else (1024, 1024)
 
@@ -321,7 +411,19 @@ class SD3FlowDPS(SD3Euler):
             delta = sigma - sigma_next
 
             if i < NFE:
-                z0y = self.data_consistency(z0t, operator, measurement, task=task, stepsize=step_size)
+                if posterior_mode == "flowdps":
+                    z0y = self.data_consistency(z0t, operator, measurement, task=task, stepsize=step_size)
+                elif posterior_mode == "uc_flowdps":
+                    z0y = self.uc_data_consistency(
+                        z0t, operator, measurement, task=task, stepsize=step_size,
+                        uc_cov_mode=uc_cov_mode, uc_mc_samples=uc_mc_samples,
+                        uc_perturb_scale=uc_perturb_scale, uc_noise_sigma=uc_noise_sigma,
+                        uc_var_eps=uc_var_eps, uc_include_logdet=uc_include_logdet,
+                        uc_detach_cov=uc_detach_cov,
+                        uc_branch_correct_steps=uc_branch_correct_steps
+                    )
+                else:
+                    raise ValueError(f"Unknown posterior_mode: {posterior_mode}")
                 z0y = (1-sigma) * z0t + sigma * z0y
 
             # renoising
