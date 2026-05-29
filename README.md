@@ -107,3 +107,17 @@ If you want to change the amount of degradation, change `deg_scale`. For SR task
 If you use `--efficient_memory`, the text encoder will pre-compute text embeddings and be removed from the GPU.
 
 This allows us to solve inverse problem with a single GPU with VRAM of 24GB.
+
+## UC-FlowDPS prototype flags
+
+The default `--posterior_mode flowdps` preserves the original FlowDPS posterior update. To run the uncertainty-calibrated prototype, keep `--method flowdps` and set `--posterior_mode uc_flowdps`.
+
+Additional prototype flags:
+- `--uc_cov_mode`: `mc_diag` estimates a diagonal measurement-space covariance `diag(AΣA^T)` with Monte Carlo perturbations around the clean latent branch; `none` disables the uncertainty term.
+- `--uc_mc_samples`: number of Monte Carlo perturbations for `mc_diag`.
+- `--uc_perturb_scale`: latent perturbation scale used for covariance sampling.
+- `--uc_noise_sigma`: measurement noise standard deviation used in `S_diag = sigma_n^2 + diag(AΣA^T)`.
+- `--uc_var_eps`: positive floor applied to `S_diag`.
+- `--uc_include_logdet`: include the Gaussian log-determinant term in the uncertainty-calibrated loss.
+- `--uc_detach_cov`: explicitly detach only the Monte Carlo covariance estimate from autograd; gradients through the main prediction `A(D(z_hat_0|t))` are still preserved.
+- `--uc_branch_correct_steps`: number of latent branch-space correction steps applied to `z_corr`. With `--uc_cov_mode none --uc_branch_correct_steps 0`, the code falls back to the original FlowDPS data-consistency update.
